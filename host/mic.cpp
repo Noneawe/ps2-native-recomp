@@ -26,10 +26,10 @@ bool g_swap = false;
 float g_gain = 1.0f;
 int g_peak[2] = {0, 0};
 unsigned long long g_frames = 0;
+unsigned long long g_empty = 0, g_short = 0, g_clears = 0;  // milliseconds with no sound waiting, with too little, and times the old sound was dropped
 
 constexpr int kRate = 48000;
 constexpr int kMaxKeep = kRate / 10;  // more than 100 ms waiting: the microphone runs ahead of the game, drop the old part
-constexpr int kKeep = kRate / 50;     // and keep 20 ms
 
 bool open_mic(Mic &m, const char *want, const char *label) {
     if (!want || !*want) return false;
@@ -63,44 +63,44 @@ bool open_mic(Mic &m, const char *want, const char *label) {
     return true;
 }
 
-// frames of this device as signed 16-bit, channel `ch` (0 or 1) out of what the device has; returns how many it gave
-int take(const Mic &m, int want_ch, std::int16_t *dst, int stride, int frames) {
+// Takes up to `frames` frames from this device, once. Channel 0 goes to `out0` and, if given, channel 1 (or channel 0 again
+// for a mono device) to `out1`; both outputs have a stride of 2 samples. Returns how many frames it gave.
+int take(const Mic &m, std::int16_t *out0, std::int16_t *out1, int frames) {
     if (!m.id) return 0;
     const int bytes_per_frame = 2 * m.channels;
     int avail = static_cast<int>(SDL_GetQueuedAudioSize(m.id)) / bytes_per_frame;
     if (avail > kMaxKeep) {
+        ++g_clears;
         SDL_ClearQueuedAudio(m.id);  // ps2run is behind real time or the device runs fast: the sound that is too old goes
         return 0;
     }
-    (void)kKeep;
     const int n = std::min(avail, frames);
-    if (n <= 0) return 0;
+    if (n <= 0) { ++g_empty; return 0; }
+    if (n < frames) ++g_short;
     static thread_local std::vector<std::int16_t> tmp;
     tmp.resize(static_cast<std::size_t>(n) * m.channels);
     SDL_DequeueAudio(m.id, tmp.data(), static_cast<Uint32>(n * bytes_per_frame));
-    const int c = std::min(want_ch, m.channels - 1);
-    for (int i = 0; i < n; ++i) {
-        float v = tmp[static_cast<std::size_t>(i) * m.channels + c] * g_gain;
-        v = std::max(-32768.0f, std::min(32767.0f, v));
-        dst[i * stride] = static_cast<std::int16_t>(v);
-    }
+    auto put = [&](std::int16_t *dst, int c) {
+        for (int i = 0; i < n; ++i) {
+            float v = tmp[static_cast<std::size_t>(i) * m.channels + c] * g_gain;
+            v = std::max(-32768.0f, std::min(32767.0f, v));
+            dst[i * 2] = static_cast<std::int16_t>(v);
+        }
+    };
+    put(out0, 0);
+    if (out1) put(out1, std::min(1, m.channels - 1));
     return n;
 }
 
 int capture(std::int16_t *dst, int frames) {
     std::memset(dst, 0, sizeof(std::int16_t) * 2 * static_cast<std::size_t>(frames));
-    int got = 0;
     const int l = g_swap ? 1 : 0, r = g_swap ? 0 : 1;  // dst offsets of player 1 and player 2
     if (g_mic[0].id) {
-        if (g_mic[0].channels >= 2) {
-            got = std::max(got, take(g_mic[0], 0, dst + l, 2, frames));
-            // the second channel of a stereo device is player 2, unless there is a microphone of its own for it
-            if (!g_mic[1].id) take(g_mic[0], 1, dst + r, 2, frames);
-        } else {
-            got = std::max(got, take(g_mic[0], 0, dst + l, 2, frames));
-        }
+        // a stereo device gives both players from the same frames (its second channel is player 2, unless a microphone of
+        // its own is set for player 2); the queue must be read once, or the two players would eat the sound twice as fast
+        take(g_mic[0], dst + l, (g_mic[0].channels >= 2 && !g_mic[1].id) ? dst + r : nullptr, frames);
     }
-    if (g_mic[1].id) got = std::max(got, take(g_mic[1], 0, dst + r, 2, frames));
+    if (g_mic[1].id) take(g_mic[1], dst + r, nullptr, frames);
     for (int i = 0; i < frames; ++i) {
         g_peak[0] = std::max(g_peak[0], std::abs(static_cast<int>(dst[2 * i + l])));
         g_peak[1] = std::max(g_peak[1], std::abs(static_cast<int>(dst[2 * i + r])));
@@ -127,7 +127,7 @@ void mic_start() {
 }
 
 void mic_stop() {
-    if (g_frames) std::fprintf(stderr, "[mic] sent %.1f s to the game; loudest sample: player 1 %d, player 2 %d (of 32767)\n", g_frames / 48000.0, g_peak[0], g_peak[1]);
+    if (g_frames) std::fprintf(stderr, "[mic] sent %.1f s to the game; loudest sample: player 1 %d, player 2 %d (of 32767); %llu ms without sound waiting, %llu ms with too little, old sound dropped %llu times\n", g_frames / 48000.0, g_peak[0], g_peak[1], g_empty, g_short, g_clears);
     g_frames = 0;
     ps2::iop::usb::set_capture(nullptr);
     for (Mic &m : g_mic) {
